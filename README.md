@@ -38,3 +38,4 @@ The key stays server-side — the browser calls `/api/extract`, which proxies to
 - `api/extract.js` — serverless handler that proxies to Anthropic
 - `vite.config.js` — mounts `/api/*.js` as endpoints during `vite dev`
   (in production these deploy as native serverless functions on Vercel)
+# meeting-notes-converter
