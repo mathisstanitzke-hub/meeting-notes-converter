@@ -239,6 +239,48 @@ async function extractPdfText(file) {
 }
 
 // ---------------------------------------------------------------------------
+//  Drag & drop helpers
+// ---------------------------------------------------------------------------
+// Pure reducer: given the current result, a drag source, and a drop target,
+// produce the next result. Used by handleDrop in the main component.
+function applyDrop(r, src, target) {
+  const actionItems = [...r.actionItems];
+  const decisions = [...r.decisions];
+  const openQuestions = [...r.openQuestions];
+
+  let payload;
+  if (src.kind === "action") payload = actionItems.splice(src.index, 1)[0];
+  else if (src.kind === "decision") payload = decisions.splice(src.index, 1)[0];
+  else if (src.kind === "question") payload = openQuestions.splice(src.index, 1)[0];
+  if (payload === undefined) return r;
+
+  const asText = (p) => (typeof p === "string" ? p : p.task || "");
+
+  if (target.kind === "owner") {
+    if (src.kind === "action") {
+      actionItems.push({ ...payload, owner: target.owner });
+    } else {
+      actionItems.push({
+        task: asText(payload),
+        owner: target.owner,
+        dueDate: "",
+        priority: "Medium",
+        source: asText(payload),
+        done: false,
+      });
+    }
+  } else if (target.kind === "decisions") {
+    decisions.push(asText(payload));
+  } else if (target.kind === "questions") {
+    openQuestions.push(asText(payload));
+  } else {
+    return r;
+  }
+
+  return { actionItems, decisions, openQuestions };
+}
+
+// ---------------------------------------------------------------------------
 //  EXPORT helpers
 // ---------------------------------------------------------------------------
 function groupByOwner(items) {
@@ -284,6 +326,129 @@ function exportPDF(result) {
   if (!w) return false;
   w.document.write(html); w.document.close();
   return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Calendar (.ics) export
+//  Parses free-form due-date strings ("Thursday", "End of week", "May 25",
+//  "2026-05-25", "5/25", etc.) into real Date objects, then emits a standard
+//  iCalendar file that Apple Calendar / Outlook / Google Calendar can open.
+// ---------------------------------------------------------------------------
+function addDays(d, n) { const r = new Date(d); r.setDate(r.getDate() + n); return r; }
+function nextWeekday(from, targetDay) {
+  const r = new Date(from);
+  let diff = (targetDay - r.getDay() + 7) % 7;
+  if (diff === 0) diff = 7; // never "today" for a weekday name
+  r.setDate(r.getDate() + diff);
+  return r;
+}
+const MONTHS_3 = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const WEEKDAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+function parseDueDate(input, base = new Date()) {
+  if (!input) return null;
+  const s = String(input).trim().toLowerCase();
+  if (!s) return null;
+  const today = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+
+  if (s === "today" || s === "tonight" || s === "eod") return today;
+  if (s === "tomorrow") return addDays(today, 1);
+  if (s.startsWith("end of week") || s === "eow" || s.startsWith("this week")) return nextWeekday(today, 5);
+  if (s.startsWith("next week")) return nextWeekday(addDays(today, 7 - today.getDay() || 7), 1);
+  if (s.startsWith("end of month") || s === "eom") return new Date(today.getFullYear(), today.getMonth() + 1, 0);
+  if (s.startsWith("next month")) return new Date(today.getFullYear(), today.getMonth() + 1, today.getDate());
+  if (s.startsWith("end of quarter") || s === "eoq") {
+    const q = Math.floor(today.getMonth() / 3);
+    return new Date(today.getFullYear(), (q + 1) * 3, 0);
+  }
+
+  for (let i = 0; i < WEEKDAY_NAMES.length; i++) {
+    if (s.includes(WEEKDAY_NAMES[i])) return nextWeekday(today, i);
+  }
+
+  const iso = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) return new Date(+iso[1], +iso[2] - 1, +iso[3]);
+
+  const eu = s.match(/^(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?$/);
+  if (eu) {
+    const yr = eu[3] ? +eu[3] : today.getFullYear();
+    return new Date(yr < 100 ? 2000 + yr : yr, +eu[2] - 1, +eu[1]);
+  }
+
+  const us = s.match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/);
+  if (us) {
+    const yr = us[3] ? +us[3] : today.getFullYear();
+    return new Date(yr < 100 ? 2000 + yr : yr, +us[1] - 1, +us[2]);
+  }
+
+  const monthMatch = s.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:[,\s]+(\d{4}))?/);
+  if (monthMatch) {
+    const mKey = monthMatch[1].slice(0, 3);
+    const month = MONTHS_3.indexOf(mKey);
+    if (month >= 0) {
+      const year = monthMatch[3] ? +monthMatch[3] : today.getFullYear();
+      const d = new Date(year, month, +monthMatch[2]);
+      // If parsed date is in the past (e.g. "May 25" said in late May), assume next year.
+      if (!monthMatch[3] && d < today) d.setFullYear(d.getFullYear() + 1);
+      return d;
+    }
+  }
+
+  return null;
+}
+
+function icsPad(n) { return String(n).padStart(2, "0"); }
+function icsDate(d) { return d.getFullYear() + icsPad(d.getMonth() + 1) + icsPad(d.getDate()); }
+function icsDateTime(d) {
+  return d.getUTCFullYear() + icsPad(d.getUTCMonth() + 1) + icsPad(d.getUTCDate()) +
+    "T" + icsPad(d.getUTCHours()) + icsPad(d.getUTCMinutes()) + icsPad(d.getUTCSeconds()) + "Z";
+}
+function icsEscape(s) {
+  return String(s || "").replace(/\\/g, "\\\\").replace(/[;,]/g, (c) => "\\" + c).replace(/\n/g, "\\n");
+}
+function buildIcs(events) {
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Meeting Notes Converter//EN", "CALSCALE:GREGORIAN"];
+  const stamp = icsDateTime(new Date());
+  events.forEach((e, i) => {
+    lines.push("BEGIN:VEVENT");
+    lines.push("UID:" + Date.now() + "-" + i + "@meeting-notes-converter");
+    lines.push("DTSTAMP:" + stamp);
+    lines.push("DTSTART;VALUE=DATE:" + icsDate(e.date));
+    lines.push("DTEND;VALUE=DATE:" + icsDate(addDays(e.date, 1)));
+    lines.push("SUMMARY:" + icsEscape(e.title));
+    if (e.description) lines.push("DESCRIPTION:" + icsEscape(e.description));
+    if (e.priority === "High") lines.push("PRIORITY:1");
+    else if (e.priority === "Low") lines.push("PRIORITY:9");
+    lines.push("END:VEVENT");
+  });
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n");
+}
+function downloadFile(content, filename, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 100);
+}
+function slugify(s) {
+  return String(s || "task").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "task";
+}
+function exportActionIcs(action) {
+  const d = parseDueDate(action.dueDate);
+  if (!d) return false;
+  const ics = buildIcs([{ date: d, title: action.task, description: action.source, priority: action.priority }]);
+  downloadFile(ics, slugify(action.task) + ".ics", "text/calendar;charset=utf-8");
+  return true;
+}
+function exportAllActionsIcs(actionItems) {
+  const events = actionItems
+    .map((a) => ({ date: parseDueDate(a.dueDate), title: a.task, description: a.source, priority: a.priority }))
+    .filter((e) => e.date instanceof Date && !isNaN(e.date));
+  if (events.length === 0) return 0;
+  downloadFile(buildIcs(events), "meeting-action-items.ics", "text/calendar;charset=utf-8");
+  return events.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,12 +528,43 @@ export default function App() {
     const l = [...r[key]]; l[i] = val; return { ...r, [key]: l };
   });
 
+  // ---- drag & drop --------------------------------------------------------
+  // Drag any card to any column or any owner group to reorganize.
+  // Cross-column drags convert between formats (action.task <-> string).
+  const [dragOver, setDragOver] = useState(null);
+  const dragRef = useRef(null);
+
+  const onDragStart = (kind, index) => (e) => {
+    dragRef.current = { kind, index };
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", JSON.stringify({ kind, index }));
+  };
+  const onDragEnd = () => { dragRef.current = null; setDragOver(null); };
+  const allowDrop = (key) => (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (dragOver !== key) setDragOver(key);
+  };
+  const onDragLeave = (e) => {
+    if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(null);
+  };
+  const handleDrop = (target) => (e) => {
+    e.preventDefault();
+    let src = dragRef.current;
+    if (!src) {
+      try { src = JSON.parse(e.dataTransfer.getData("text/plain")); } catch { return; }
+    }
+    if (!src) return;
+    setResult((r) => applyDrop(r, src, target));
+    setDragOver(null);
+  };
+
+  const grouped = result ? groupByOwner(result.actionItems) : [];
+
   const doExport = () => {
     if (!result) return;
     if (!exportPDF(result)) setError("Pop-up blocked - allow pop-ups to export PDF.");
   };
-
-  const grouped = result ? groupByOwner(result.actionItems) : [];
 
   return (
     <div style={{ minHeight: "100vh", background: "linear-gradient(180deg,#FBF7F2 0%,#F3EDE4 100%)", fontFamily: "'Georgia','Times New Roman',serif", color: "#2A2722", padding: "0 0 80px" }}>
@@ -412,7 +608,7 @@ export default function App() {
           {pdfStatus && <div style={{ marginTop: 10, fontSize: 13, color: "#6A8A5E", fontFamily: "system-ui,sans-serif" }}>{pdfStatus}</div>}
         </section>
 
-        {engine === "fallback" && <Notice tone="warn">&#9889; AI engine unavailable - showing results from the built-in rule-based parser. Add an ANTHROPIC_API_KEY to .env for full AI analysis.</Notice>}
+        {engine === "fallback" && <Notice tone="warn">&#9889; AI engine unavailable - showing results from the built-in rule-based parser. Add an OPENAI_API_KEY to .env for full AI analysis.</Notice>}
         {error && <Notice tone="error">{error}</Notice>}
 
         {result && (
@@ -422,19 +618,62 @@ export default function App() {
                 <span style={{ background: engine === "AI" ? "#DFF0E4" : "#FCEFD8", color: engine === "AI" ? "#2E7D46" : "#8A6313", padding: "3px 10px", borderRadius: 999, fontWeight: 700, fontSize: 11, letterSpacing: ".05em", textTransform: "uppercase" }}>
                   {engine === "AI" ? "AI analysis" : "Rule-based"}
                 </span>
-                Click any field to edit it.
+                Click any field to edit. Drag any card to reorganize.
               </div>
 
-              <button onClick={doExport} style={{ background: "#2A2722", color: "#fff", border: "none", padding: "10px 20px", borderRadius: 10, fontSize: 14, fontWeight: 600, cursor: "pointer", fontFamily: "system-ui,sans-serif", display: "inline-flex", alignItems: "center", gap: 8 }}>
-                &#11015; Export PDF
-              </button>
+              <div style={{ display: "inline-flex", gap: 8 }}>
+                <button
+                  onClick={() => {
+                    const n = exportAllActionsIcs(result.actionItems);
+                    if (n === 0) setError("No action items with parseable due dates to export.");
+                  }}
+                  title="Download all action items with due dates as a .ics calendar file"
+                  style={{ background: "#fff", border: "1px solid #DCD0C1", color: "#544B41", padding: "10px 16px", borderRadius: 10, fontSize: 14, fontWeight: 600, cursor: "pointer", fontFamily: "system-ui,sans-serif", display: "inline-flex", alignItems: "center", gap: 8 }}
+                >
+                  &#128197; Add all to calendar
+                </button>
+                <button onClick={doExport} style={{ background: "#2A2722", color: "#fff", border: "none", padding: "10px 20px", borderRadius: 10, fontSize: 14, fontWeight: 600, cursor: "pointer", fontFamily: "system-ui,sans-serif", display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  &#11015; Export PDF
+                </button>
+              </div>
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1.5fr 1fr 1fr", gap: 18, alignItems: "start" }}>
               <Panel title="Action Items" count={result.actionItems.length} accent="#E0532E">
-                {result.actionItems.length === 0 && <Empty>No action items detected.</Empty>}
+                {result.actionItems.length === 0 && (
+                  <div
+                    onDragOver={allowDrop("owner:Unassigned")}
+                    onDragLeave={onDragLeave}
+                    onDrop={handleDrop({ kind: "owner", owner: "Unassigned" })}
+                    style={{
+                      padding: "20px 12px",
+                      border: "2px dashed " + (dragOver === "owner:Unassigned" ? "#E0532E" : "#EEE4D7"),
+                      borderRadius: 12,
+                      color: "#B6ABA0",
+                      fontStyle: "italic",
+                      fontSize: 13.5,
+                      textAlign: "center",
+                      fontFamily: "system-ui,sans-serif",
+                    }}
+                  >
+                    No action items. Drag a decision or question here to convert it.
+                  </div>
+                )}
                 {grouped.map(([owner, items]) => (
-                  <div key={owner} style={{ marginBottom: 18 }}>
+                  <div
+                    key={owner}
+                    onDragOver={allowDrop("owner:" + owner)}
+                    onDragLeave={onDragLeave}
+                    onDrop={handleDrop({ kind: "owner", owner })}
+                    style={{
+                      marginBottom: 14,
+                      padding: 6,
+                      border: "2px dashed " + (dragOver === "owner:" + owner ? "#E0532E" : "transparent"),
+                      borderRadius: 12,
+                      transition: "border-color .15s, background .15s",
+                      background: dragOver === "owner:" + owner ? "#FFF5F0" : "transparent",
+                    }}
+                  >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 9px" }}>
                       <span style={{ width: 26, height: 26, borderRadius: "50%", background: owner === "Unassigned" ? "#D9CDBD" : "#1F3A5F", color: "#fff", fontSize: 12, fontWeight: 700, display: "inline-flex", alignItems: "center", justifyContent: "center", fontFamily: "system-ui,sans-serif" }}>
                         {owner === "Unassigned" ? "?" : owner[0].toUpperCase()}
@@ -445,14 +684,31 @@ export default function App() {
                     {items.map((a) => {
                       const i = result.actionItems.indexOf(a);
                       return (
-                        <div key={i} className="card" style={{ background: a.done ? "#F4F0EA" : "#fff", border: "1px solid #EEE4D7", borderRadius: 13, padding: "13px 14px", marginBottom: 10, marginLeft: 6, opacity: a.done ? 0.62 : 1 }}>
+                        <div
+                          key={i}
+                          className="card"
+                          draggable
+                          onDragStart={onDragStart("action", i)}
+                          onDragEnd={onDragEnd}
+                          style={{ background: a.done ? "#F4F0EA" : "#fff", border: "1px solid #EEE4D7", borderRadius: 13, padding: "13px 14px", marginBottom: 10, marginLeft: 6, opacity: a.done ? 0.62 : 1, cursor: "grab" }}
+                        >
                           <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+                            <span title="Drag to reorganize" style={{ color: "#C9B7A8", fontSize: 14, marginTop: 2, userSelect: "none", lineHeight: 1, letterSpacing: "-2px" }}>⋮⋮</span>
                             <input type="checkbox" checked={a.done} onChange={(e) => updateAction(i, "done", e.target.checked)} style={{ marginTop: 4, width: 16, height: 16, accentColor: "#E0532E", cursor: "pointer" }} />
                             <div style={{ flex: 1 }}>
-                              <Editable value={a.task} placeholder="Task..." onChange={(v) => updateAction(i, "task", v)} multiline style={{ fontSize: 15.5, lineHeight: 1.45, display: "block", textDecoration: a.done ? "line-through" : "none" }} />
+                              <Editable value={a.task} placeholder="Task..." onChange={(v) => updateAction(i, "task", v)} multiline style={{ fontSize: 15.5, lineHeight: 1.45, display: "block", textDecoration: a.done ? "line-through" : "none", cursor: "text" }} />
                               <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10, flexWrap: "wrap", fontFamily: "system-ui,sans-serif" }}>
                                 <span style={{ fontSize: 12.5, color: "#7C7065", background: "#F4EEE5", padding: "4px 10px", borderRadius: 999 }}>&#128197; <Editable value={a.dueDate} placeholder="No date" onChange={(v) => updateAction(i, "dueDate", v)} style={{ color: "#544B41" }} /></span>
                                 <PriorityBadge value={a.priority} onChange={(v) => updateAction(i, "priority", v)} />
+                                {parseDueDate(a.dueDate) && (
+                                  <button
+                                    onClick={() => exportActionIcs(a)}
+                                    title={"Add to calendar (" + parseDueDate(a.dueDate).toDateString() + ")"}
+                                    style={{ background: "transparent", border: "1px solid #DCD0C1", color: "#6A6259", padding: "3px 9px", borderRadius: 999, fontSize: 11, cursor: "pointer", fontFamily: "system-ui,sans-serif", display: "inline-flex", alignItems: "center", gap: 4 }}
+                                  >
+                                    &#128197;&#65039; Add to calendar
+                                  </button>
+                                )}
                               </div>
                               {a.source && <div style={{ marginTop: 9, fontSize: 12, color: "#A89B8C", fontStyle: "italic", borderLeft: "2px solid #EADFCF", paddingLeft: 9, lineHeight: 1.4 }}>{a.source}</div>}
                             </div>
@@ -465,23 +721,67 @@ export default function App() {
               </Panel>
 
               <Panel title="Key Decisions" count={result.decisions.length} accent="#2E7D46">
-                {result.decisions.length === 0 && <Empty>No decisions detected.</Empty>}
-                {result.decisions.map((d, i) => (
-                  <div key={i} className="card" style={{ background: "#fff", border: "1px solid #EEE4D7", borderRadius: 13, padding: "12px 14px", marginBottom: 10, display: "flex", gap: 9 }}>
-                    <span style={{ color: "#2E7D46", fontWeight: 700, lineHeight: 1.4 }}>&#10003;</span>
-                    <Editable value={d} placeholder="Decision..." onChange={(v) => updateList("decisions", i, v)} multiline style={{ fontSize: 14.5, lineHeight: 1.45, flex: 1 }} />
-                  </div>
-                ))}
+                <div
+                  onDragOver={allowDrop("decisions")}
+                  onDragLeave={onDragLeave}
+                  onDrop={handleDrop({ kind: "decisions" })}
+                  style={{
+                    minHeight: 80,
+                    padding: 6,
+                    border: "2px dashed " + (dragOver === "decisions" ? "#2E7D46" : "transparent"),
+                    borderRadius: 12,
+                    transition: "border-color .15s, background .15s",
+                    background: dragOver === "decisions" ? "#EEF8F1" : "transparent",
+                  }}
+                >
+                  {result.decisions.length === 0 && <Empty>No decisions detected. Drag a card here to convert it.</Empty>}
+                  {result.decisions.map((d, i) => (
+                    <div
+                      key={i}
+                      className="card"
+                      draggable
+                      onDragStart={onDragStart("decision", i)}
+                      onDragEnd={onDragEnd}
+                      style={{ background: "#fff", border: "1px solid #EEE4D7", borderRadius: 13, padding: "12px 14px", marginBottom: 10, display: "flex", gap: 9, cursor: "grab" }}
+                    >
+                      <span title="Drag to reorganize" style={{ color: "#C9B7A8", fontSize: 14, userSelect: "none", lineHeight: 1.4, letterSpacing: "-2px" }}>⋮⋮</span>
+                      <span style={{ color: "#2E7D46", fontWeight: 700, lineHeight: 1.4 }}>&#10003;</span>
+                      <Editable value={d} placeholder="Decision..." onChange={(v) => updateList("decisions", i, v)} multiline style={{ fontSize: 14.5, lineHeight: 1.45, flex: 1, cursor: "text" }} />
+                    </div>
+                  ))}
+                </div>
               </Panel>
 
               <Panel title="Open Questions" count={result.openQuestions.length} accent="#B07A4F">
-                {result.openQuestions.length === 0 && <Empty>No open questions detected.</Empty>}
-                {result.openQuestions.map((q, i) => (
-                  <div key={i} className="card" style={{ background: "#fff", border: "1px solid #EEE4D7", borderRadius: 13, padding: "12px 14px", marginBottom: 10, display: "flex", gap: 9 }}>
-                    <span style={{ color: "#B07A4F", fontWeight: 700, lineHeight: 1.3 }}>?</span>
-                    <Editable value={q} placeholder="Question..." onChange={(v) => updateList("openQuestions", i, v)} multiline style={{ fontSize: 14.5, lineHeight: 1.45, flex: 1 }} />
-                  </div>
-                ))}
+                <div
+                  onDragOver={allowDrop("questions")}
+                  onDragLeave={onDragLeave}
+                  onDrop={handleDrop({ kind: "questions" })}
+                  style={{
+                    minHeight: 80,
+                    padding: 6,
+                    border: "2px dashed " + (dragOver === "questions" ? "#B07A4F" : "transparent"),
+                    borderRadius: 12,
+                    transition: "border-color .15s, background .15s",
+                    background: dragOver === "questions" ? "#FAF3EA" : "transparent",
+                  }}
+                >
+                  {result.openQuestions.length === 0 && <Empty>No open questions detected. Drag a card here to convert it.</Empty>}
+                  {result.openQuestions.map((q, i) => (
+                    <div
+                      key={i}
+                      className="card"
+                      draggable
+                      onDragStart={onDragStart("question", i)}
+                      onDragEnd={onDragEnd}
+                      style={{ background: "#fff", border: "1px solid #EEE4D7", borderRadius: 13, padding: "12px 14px", marginBottom: 10, display: "flex", gap: 9, cursor: "grab" }}
+                    >
+                      <span title="Drag to reorganize" style={{ color: "#C9B7A8", fontSize: 14, userSelect: "none", lineHeight: 1.3, letterSpacing: "-2px" }}>⋮⋮</span>
+                      <span style={{ color: "#B07A4F", fontWeight: 700, lineHeight: 1.3 }}>?</span>
+                      <Editable value={q} placeholder="Question..." onChange={(v) => updateList("openQuestions", i, v)} multiline style={{ fontSize: 14.5, lineHeight: 1.45, flex: 1, cursor: "text" }} />
+                    </div>
+                  ))}
+                </div>
               </Panel>
             </div>
           </>

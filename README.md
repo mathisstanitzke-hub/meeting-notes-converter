@@ -26,11 +26,11 @@ To enable real AI analysis:
 ```bash
 cp .env.example .env
 # paste your key into .env
-ANTHROPIC_API_KEY=sk-ant-...
+OPENAI_API_KEY=sk-...
 npm run dev
 ```
 
-The key stays server-side — the browser calls `/api/extract`, which proxies to Anthropic.
+The key stays server-side — the browser calls `/api/extract`, which proxies to OpenAI.
 
 ## Architecture
 

@@ -1,4 +1,4 @@
-// Serverless handler: proxies meeting-note extraction to Anthropic's API.
+// Serverless handler: proxies meeting-note extraction to OpenAI's API.
 // Used both by `vite dev` (via the local-api plugin) and by Vercel/Netlify
 // in production. Keeps the API key on the server, never in the browser.
 
@@ -36,43 +36,49 @@ export default async function handler(req, res) {
   if (!notes.trim()) return res.status(400).json({ error: "No notes provided" });
 
   const apiKey =
-    (req.env && req.env.ANTHROPIC_API_KEY) || process.env.ANTHROPIC_API_KEY;
+    (req.env && req.env.OPENAI_API_KEY) || process.env.OPENAI_API_KEY;
   if (!apiKey) {
-    return res.status(503).json({ error: "ANTHROPIC_API_KEY not configured" });
+    return res.status(503).json({ error: "OPENAI_API_KEY not configured" });
   }
 
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
+      Authorization: "Bearer " + apiKey,
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
-      max_tokens: 2000,
-      messages: [{ role: "user", content: EXTRACTION_PROMPT + notes }],
+      model: "gpt-4o-mini",
+      messages: [
+        {
+          role: "system",
+          content:
+            "You analyze meeting notes and return only strict JSON in the exact shape requested. No markdown, no commentary.",
+        },
+        { role: "user", content: EXTRACTION_PROMPT + notes },
+      ],
+      response_format: { type: "json_object" },
+      temperature: 0.2,
     }),
   });
 
   if (!response.ok) {
     const errText = await response.text();
     return res.status(response.status).json({
-      error: "Anthropic API error",
+      error: "OpenAI API error",
       detail: errText.slice(0, 500),
     });
   }
 
   const data = await response.json();
-  const text = data.content
-    .filter((b) => b.type === "text")
-    .map((b) => b.text)
-    .join("\n")
-    .replace(/```json|```/g, "")
-    .trim();
+  const text = (data.choices &&
+    data.choices[0] &&
+    data.choices[0].message &&
+    data.choices[0].message.content) || "";
 
   try {
-    const parsed = JSON.parse(text);
+    const cleaned = text.replace(/```json|```/g, "").trim();
+    const parsed = JSON.parse(cleaned);
     return res.status(200).json(parsed);
   } catch {
     return res.status(502).json({
